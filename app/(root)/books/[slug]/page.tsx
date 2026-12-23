@@ -50,7 +50,7 @@ export default async function BookDetailsPage({ params }: Props) {
           />
         </svg>
       </Link>
- <VapiControls book={book}/>
+ <VapiControls book={book} canDelete={book.clerkId === userId}/>
       
     </main>
   );

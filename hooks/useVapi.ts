@@ -10,6 +10,7 @@ import { IBook, Messages } from "@/types";
 import {
   startVoiceSession,
   endVoiceSession,
+  cancelVoiceSession,
 } from "../lib/actions/sessions.action";
 
 const VAPI_API_KEY = process.env.NEXT_PUBLIC_VAPI_API_KEY;
@@ -38,9 +39,20 @@ export function useVapi(book: IBook) {
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const startTimeRef = useRef<number | null>(null);
   const sessionIdRef = useRef<string | null>(null);
+  const limitSecondsRef = useRef<number | null>(null);
   const isStoppingRef = useRef(false);
 
   const voice = book.persona || DEFAULT_VOICE;
+
+  // Safe to call more than once: a call can end through several events.
+  const finishSession = () => {
+    const sessionId = sessionIdRef.current;
+    if (!sessionId) return;
+    sessionIdRef.current = null;
+    endVoiceSession(sessionId).catch((error) =>
+      console.error("END SESSION ERROR:", error),
+    );
+  };
 
   //db save
   const saveMessageToDB = async (message: Messages) => {
@@ -125,6 +137,19 @@ useEffect(() => {
       "call-end": () => {
         setStatus("idle");
 
+        // Vapi ends the call at the time limit, so explain why it stopped.
+        const limitSeconds = limitSecondsRef.current;
+        if (
+          startTimeRef.current &&
+          limitSeconds &&
+          (Date.now() - startTimeRef.current) / 1000 >= limitSeconds - 2
+        ) {
+          setLimitError(
+            `This conversation reached its ${limitSeconds / 60}-minute limit.`,
+          );
+        }
+        finishSession();
+
         if (timerRef.current) {
           clearInterval(timerRef.current);
           timerRef.current = null;
@@ -192,6 +217,7 @@ useEffect(() => {
       error: (err: any) => {
         console.error(err);
         setStatus("idle");
+        finishSession();
       },
     };
 
@@ -208,6 +234,19 @@ useEffect(() => {
     };
   }, []);
 
+  // Leaving the page doesn't end a call by itself, and it would keep using credits.
+  useEffect(() => {
+    return () => {
+      if (!sessionIdRef.current) return;
+      vapiRef.current?.stop();
+      finishSession();
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
   // ✅ START
   const start = useCallback(async () => {
     if (!userId || !vapiRef.current) return;
@@ -215,8 +254,30 @@ useEffect(() => {
     setStatus("connecting");
     setLimitError(null);
 
+    let sessionId: string | undefined;
+    // A call that never connected shouldn't use up one of the user's sessions.
+    const undoSession = () => {
+      sessionIdRef.current = null;
+      if (sessionId) {
+        cancelVoiceSession(sessionId).catch(console.error);
+      }
+    };
+
     try {
-      await vapiRef.current.start(ASSISTANT_ID, {
+      const session = await startVoiceSession(String(book._id));
+      if (!session.success || !session.sessionId) {
+        setLimitError(session.error ?? "Couldn't start the conversation.");
+        setStatus("idle");
+        return;
+      }
+
+      sessionId = session.sessionId;
+      sessionIdRef.current = sessionId;
+      const limitSeconds = (session.maxDurationMinutes ?? 3) * 60;
+      limitSecondsRef.current = limitSeconds;
+
+      const call = await vapiRef.current.start(ASSISTANT_ID, {
+        maxDurationSeconds: limitSeconds,
         firstMessage: `Hey, have you read ${book.title}?`,
         variableValues: {
           title: book.title,
@@ -230,8 +291,16 @@ useEffect(() => {
           ...VOICE_SETTINGS,
         },
       });
+
+      // Vapi returns null rather than throwing when a call fails to start.
+      if (!call) {
+        undoSession();
+        setLimitError("Couldn't start the conversation. Please try again.");
+        setStatus("idle");
+      }
     } catch (err) {
       console.error(err);
+      undoSession();
       setStatus("idle");
     }
   }, [book._id, book.title, book.author, userId, voice]);
@@ -245,6 +314,7 @@ useEffect(() => {
     isStoppingRef.current = true;
 
     vapiRef.current.stop();
+    finishSession();
 
     // 🔥 force UI reset immediately
     setStatus("idle");

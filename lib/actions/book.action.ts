@@ -4,8 +4,12 @@ import { CreateBook, TextSegment } from "@/types";
 import { escapeRegex, generateSlug, serializeData } from "../utils";
 import Book from "@/database/models/book.model";
 import BookSegment from "@/database/models/bookSegment.model";
+import Chat from "@/database/models/Chat";
 import  mongoose  from "mongoose";
 import { auth } from "@clerk/nextjs/server";
+import { del } from "@vercel/blob";
+import { revalidatePath } from "next/cache";
+import { getPlanLimits } from "@/lib/subscription.server";
 
 
 //import Book from "@/database/models/book.model";
@@ -59,8 +63,37 @@ export const checkBookExists=async(title:string)=>{
     }
 }
 
+const getBookLimitError = async (userId: string) => {
+  const { maxBooks } = await getPlanLimits();
+  const bookCount = await Book.countDocuments({ clerkId: userId });
+  return bookCount >= maxBooks
+    ? `You've reached your limit of ${maxBooks} books. Delete one to upload another.`
+    : null;
+};
+
+// Lets the upload form stop before it uploads any files. createBook checks again.
+export const checkBookLimit = async () => {
+  try {
+    const { userId } = await auth();
+    if (!userId) {
+      return { allowed: false, error: "Please sign in to upload a book." };
+    }
+    await connectToDatabase();
+    const error = await getBookLimitError(userId);
+    return { allowed: !error, error };
+  } catch (e) {
+    console.error("Error checking book limit:", e);
+    return { allowed: false, error: "Couldn't check your book limit. Please try again." };
+  }
+};
+
 export const createBook = async (bookData: CreateBook) => {
   try {
+    // The owner comes from the session, so the limit can't be avoided with another ID.
+    const { userId } = await auth();
+    if (!userId) {
+      return { success: false, error: "Please sign in to upload a book." };
+    }
     await connectToDatabase();
     const slug = generateSlug(bookData.title);
     const existingBook = await Book.findOne({ slug });
@@ -73,8 +106,11 @@ export const createBook = async (bookData: CreateBook) => {
         alreadyExists: true,
       };
     }
-    //check subscription limits before creating a book
-    const book = await Book.create({ ...bookData, slug, totalSegments: 0 });
+    const limitError = await getBookLimitError(userId);
+    if (limitError) {
+      return { success: false, error: limitError };
+    }
+    const book = await Book.create({ ...bookData, clerkId: userId, slug, totalSegments: 0 });
     return { success: true, data: serializeData(book) };
     // const response = await fetch("/api/books", {
     //     method: "POST",
@@ -137,9 +173,10 @@ export const saveBookSegments = async (
   }
 };
 
-// Removes a partly saved book after a failed upload. Server Actions can be called
-// directly, so the owner is taken from the session rather than from an argument.
-export const deleteBookAndSegments = async (bookId: string) => {
+// Permanently removes a book, its text, its chats and its files. Also used to clean up
+// after a failed upload. Server Actions can be called directly, so the owner is taken
+// from the session rather than from an argument.
+export const deleteBook = async (bookId: string) => {
   try {
     const { userId } = await auth();
     if (!userId) {
@@ -152,8 +189,22 @@ export const deleteBookAndSegments = async (bookId: string) => {
       return { success: false, error: "Book not found" };
     }
 
+    // The book record goes last, so a failure here can be retried.
     await BookSegment.deleteMany({ bookId });
+    await Chat.deleteMany({ bookId });
     await Book.findByIdAndDelete(bookId);
+
+    // The book is already gone at this point, so a storage failure shouldn't report
+    // the delete as failed. The worst case is a leftover file.
+    const files = [book.fileURL, book.coverURL].filter(Boolean);
+    if (files.length > 0) {
+      await del(files, { token: process.env.bookmind_READ_WRITE_TOKEN }).catch((e) =>
+        console.error("Error deleting book files:", e),
+      );
+    }
+
+    // Clears cached pages, so the library stops listing this book.
+    revalidatePath("/");
     return { success: true };
   } catch (e) {
     console.error("Error deleting book:", e);

@@ -6,7 +6,7 @@ import * as z from "zod";
 import { Upload, Image, X, BookOpen } from "lucide-react";
 import { batchSegments, cn, parsePDFFile } from "@/lib/utils";
 import { useAuth } from "@clerk/nextjs";
-import { checkBookExists, createBook, deleteBookAndSegments, saveBookSegments } from "@/lib/actions/book.action";
+import { checkBookExists, checkBookLimit, createBook, deleteBook, saveBookSegments } from "@/lib/actions/book.action";
 import { useRouter } from "next/navigation";
 import { upload } from "@vercel/blob/client";
 import type { PutBlobResult } from "@vercel/blob";
@@ -185,6 +185,11 @@ const UploadForm = () => {
         router.push(`/books/${existsCheck.data.slug}`);
         return;
       }
+      const bookLimit = await checkBookLimit();
+      if (!bookLimit.allowed) {
+        toast.error(bookLimit.error ?? "You can't upload another book right now.");
+        return;
+      }
       const fileTitle = data.title.replace(/\s+/g, "-").toLowerCase();
       const pdfFile = data.pdfFile;
       const parsedPDF = await parsePDFFile(pdfFile);
@@ -270,7 +275,7 @@ router.push(`/`)
       );
       if (createdBookId) {
         // Don't let a cleanup failure hide the original error.
-        await deleteBookAndSegments(createdBookId).catch((cleanupError) =>
+        await deleteBook(createdBookId).catch((cleanupError) =>
           console.error("Error cleaning up book:", cleanupError),
         );
       }

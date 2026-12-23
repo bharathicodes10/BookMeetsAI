@@ -1,40 +1,48 @@
 'use server';
 
+import {auth} from "@clerk/nextjs/server";
 import {EndSessionResult, StartSessionResult} from "@/types";
 import {connectToDatabase} from "@/database/mongoose";
 import VoiceSession from "@/database/models/voiceSession.model";
-import {getCurrentBillingPeriodStart} from "@/lib/subscription-constants";
+import {getCurrentBillingPeriodStart, MAX_VISITOR_SESSIONS_PER_MONTH} from "@/lib/subscription-constants";
+import {getPlanLimits, isOwner} from "@/lib/subscription.server";
 
-export const startVoiceSession = async (clerkId: string, bookId: string): Promise<StartSessionResult> => {
+// The user always comes from the session, because Server Actions can be called directly.
+export const startVoiceSession = async (bookId: string): Promise<StartSessionResult> => {
     try {
+        const { userId } = await auth();
+        if (!userId) {
+            return { success: false, error: 'Please sign in to start a conversation.' };
+        }
+
         await connectToDatabase();
 
-        // Limits/Plan to see whether a session is allowed.
-        const { getUserPlan } = await import("@/lib/subscription.server");
-        const { PLAN_LIMITS, getCurrentBillingPeriodStart } = await import("@/lib/subscription-constants");
-
-        const plan = await getUserPlan();
-        const limits = PLAN_LIMITS[plan];
+        const limits = await getPlanLimits();
         const billingPeriodStart = getCurrentBillingPeriodStart();
 
-        const sessionCount = await VoiceSession.countDocuments({
-            clerkId,
-            billingPeriodStart
-        });
-
+        const sessionCount = await VoiceSession.countDocuments({ clerkId: userId, billingPeriodStart });
         if (sessionCount >= limits.maxSessionsPerMonth) {
-            const { revalidatePath } = await import("next/cache");
-            revalidatePath("/");
-
             return {
                 success: false,
-                error: `You have reached the monthly session limit for your ${plan} plan (${limits.maxSessionsPerMonth}). Please upgrade for more sessions.`,
-                isBillingError: true,
+                error: `You've used all ${limits.maxSessionsPerMonth} of your conversations this month.`,
             };
         }
 
+        if (!isOwner(userId)) {
+            const visitorSessions = await VoiceSession.countDocuments({
+                clerkId: { $ne: process.env.OWNER_CLERK_ID ?? '' },
+                billingPeriodStart,
+            });
+            if (visitorSessions >= MAX_VISITOR_SESSIONS_PER_MONTH) {
+                return {
+                    success: false,
+                    error: "BookMeetsAI has reached its limit of free conversations this month. Please try again next month.",
+                };
+            }
+        }
+
         const session = await VoiceSession.create({
-            clerkId,
+            clerkId: userId,
             bookId,
             startedAt: new Date(),
             billingPeriodStart,
@@ -52,16 +60,20 @@ export const startVoiceSession = async (clerkId: string, bookId: string): Promis
     }
 }
 
-export const endVoiceSession = async (sessionId: string, durationSeconds: number): Promise<EndSessionResult> => {
+export const endVoiceSession = async (sessionId: string): Promise<EndSessionResult> => {
     try {
+        const { userId } = await auth();
+        if (!userId) return { success: false, error: 'Unauthorized' };
+
         await connectToDatabase();
 
-        const result = await VoiceSession.findByIdAndUpdate(sessionId, {
-            endedAt: new Date(),
-            durationSeconds,
-        });
+        const session = await VoiceSession.findOne({ _id: sessionId, clerkId: userId });
+        if (!session) return { success: false, error: 'Voice session not found.' };
 
-        if(!result) return { success: false, error: 'Voice session not found.' }
+        const endedAt = new Date();
+        session.endedAt = endedAt;
+        session.durationSeconds = Math.round((endedAt.getTime() - session.startedAt.getTime()) / 1000);
+        await session.save();
 
         return { success: true }
     } catch (e) {
@@ -70,3 +82,18 @@ export const endVoiceSession = async (sessionId: string, durationSeconds: number
     }
 }
 
+// Removes a session whose call never connected, so it doesn't count against the user.
+export const cancelVoiceSession = async (sessionId: string): Promise<EndSessionResult> => {
+    try {
+        const { userId } = await auth();
+        if (!userId) return { success: false, error: 'Unauthorized' };
+
+        await connectToDatabase();
+        await VoiceSession.deleteOne({ _id: sessionId, clerkId: userId });
+
+        return { success: true }
+    } catch (e) {
+        console.error('Error cancelling voice session', e);
+        return { success: false, error: 'Failed to cancel voice session.' }
+    }
+}

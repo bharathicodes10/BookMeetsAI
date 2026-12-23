@@ -10,10 +10,11 @@ import { toast } from "sonner";
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 import Transcript from "./Transcript";
+import DeleteBookButton from "./DeleteBookButton";
 
 
 
-const VapiControls = ({ book }: { book: IBook }) => {
+const VapiControls = ({ book, canDelete }: { book: IBook; canDelete: boolean }) => {
   
   const {
     status,
@@ -28,17 +29,11 @@ const VapiControls = ({ book }: { book: IBook }) => {
   } = useVapi(book);
   const router = useRouter();
 
-  // useEffect(() => {
-  //     if (limitError) {
-  //         toast.error(limitError);
-  //         if (isBillingError) {
-  //             router.push("/subscriptions");
-  //         } else {
-  //             router.push("/");
-  //         }
-  //         clearError();
-  //     }
-  // }, [isBillingError, limitError, router, clearError]);
+  useEffect(() => {
+    if (limitError) {
+      toast.error(limitError);
+    }
+  }, [limitError]);
 
   const formatDuration = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -137,6 +132,14 @@ const VapiControls = ({ book }: { book: IBook }) => {
                   {formatDuration(duration)}
                 </span>
               </div>
+
+              {canDelete && (
+                <DeleteBookButton
+                  bookId={String(book._id)}
+                  title={book.title}
+                  disabled={status !== "idle"}
+                />
+              )}
             </div>
           </div>
         </div>
