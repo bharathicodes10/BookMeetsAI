@@ -5,6 +5,7 @@ import { escapeRegex, generateSlug, serializeData } from "../utils";
 import Book from "@/database/models/book.model";
 import BookSegment from "@/database/models/bookSegment.model";
 import  mongoose  from "mongoose";
+import { auth } from "@clerk/nextjs/server";
 
 
 //import Book from "@/database/models/book.model";
@@ -94,6 +95,7 @@ export const createBook = async (bookData: CreateBook) => {
   }
 };
 
+// Called once per batch, so totalSegments is incremented rather than overwritten.
 export const saveBookSegments = async (
   bookId: string,
   clerkId: string,
@@ -112,7 +114,7 @@ export const saveBookSegments = async (
       }),
     );
     await BookSegment.insertMany(segmentstoInsert);
-    await Book.findByIdAndUpdate(bookId, { totalSegments: segments.length });
+    await Book.findByIdAndUpdate(bookId, { $inc: { totalSegments: segments.length } });
     console.log(`Saved ${segments.length} segments for book ${bookId}`);
     return {
       success: true,
@@ -128,6 +130,33 @@ export const saveBookSegments = async (
     console.log(
       "Deleted book segments and books due to failure of saving segments",
     );
+    return {
+      success: false,
+      error: e instanceof Error ? e.message : "Unknown error",
+    };
+  }
+};
+
+// Removes a partly saved book after a failed upload. Server Actions can be called
+// directly, so the owner is taken from the session rather than from an argument.
+export const deleteBookAndSegments = async (bookId: string) => {
+  try {
+    const { userId } = await auth();
+    if (!userId) {
+      return { success: false, error: "Unauthorized" };
+    }
+
+    await connectToDatabase();
+    const book = await Book.findOne({ _id: bookId, clerkId: userId });
+    if (!book) {
+      return { success: false, error: "Book not found" };
+    }
+
+    await BookSegment.deleteMany({ bookId });
+    await Book.findByIdAndDelete(bookId);
+    return { success: true };
+  } catch (e) {
+    console.error("Error deleting book:", e);
     return {
       success: false,
       error: e instanceof Error ? e.message : "Unknown error",

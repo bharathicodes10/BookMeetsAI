@@ -67,6 +67,32 @@ export const splitIntoSegments = (
   return segments;
 };
 
+// Groups segments so each Server Action call stays under Next's 1 MB body limit.
+// Measured in bytes, not segments: Tamil text takes about 3 bytes per letter.
+export const batchSegments = (
+    segments: TextSegment[],
+    maxBytes: number = 700_000,
+): TextSegment[][] => {
+  const encoder = new TextEncoder();
+  const batches: TextSegment[][] = [];
+  let current: TextSegment[] = [];
+  let currentBytes = 0;
+
+  for (const segment of segments) {
+    const size = encoder.encode(JSON.stringify(segment)).length;
+    if (current.length > 0 && currentBytes + size > maxBytes) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(segment);
+    currentBytes += size;
+  }
+  if (current.length > 0) batches.push(current);
+
+  return batches;
+};
+
 // Get voice data by persona key or voice ID
 export const getVoice = (persona?: string) => {
   if (!persona) return voiceOptions[DEFAULT_VOICE];

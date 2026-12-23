@@ -221,6 +221,7 @@ useEffect(() => {
         variableValues: {
           title: book.title,
           author: book.author,
+          bookId: book._id,
         },
         voice: {
           provider: "11labs",
@@ -233,7 +234,7 @@ useEffect(() => {
       console.error(err);
       setStatus("idle");
     }
-  }, [book.title, book.author, userId, voice]);
+  }, [book._id, book.title, book.author, userId, voice]);
 
   // ✅ STOP
   const stop = useCallback(() => {

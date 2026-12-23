@@ -4,9 +4,9 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
 import { Upload, Image, X, BookOpen } from "lucide-react";
-import { cn, parsePDFFile } from "@/lib/utils";
+import { batchSegments, cn, parsePDFFile } from "@/lib/utils";
 import { useAuth } from "@clerk/nextjs";
-import { checkBookExists, createBook, saveBookSegments } from "@/lib/actions/book.action";
+import { checkBookExists, createBook, deleteBookAndSegments, saveBookSegments } from "@/lib/actions/book.action";
 import { useRouter } from "next/navigation";
 import { upload } from "@vercel/blob/client";
 import type { PutBlobResult } from "@vercel/blob";
@@ -171,6 +171,8 @@ const UploadForm = () => {
       return;
     }
     //Posthog event tracking
+    // Set once the book record exists, so a later failure can remove it.
+    let createdBookId: string | undefined;
     try {
       setIsSubmitting(true);
       // TODO: Handle form submission
@@ -181,6 +183,7 @@ const UploadForm = () => {
         );
         reset();
         router.push(`/books/${existsCheck.data.slug}`);
+        return;
       }
       const fileTitle = data.title.replace(/\s+/g, "-").toLowerCase();
       const pdfFile = data.pdfFile;
@@ -235,21 +238,25 @@ const UploadForm = () => {
 
         fileSize: pdfFile.size,
       });console.log("create book result:",book);
+      // createBook reports a duplicate with success: false, so check for it first.
+      if (book.alreadyExists) {
+        toast.info("Book with same title already exists.");
+        reset();
+        router.push(`/books/${book.data.slug}`);
+        return;
+      }
       if (!book.success) {
-  throw new Error("Failed to create book");
-}
+        throw new Error(book.error ?? "Failed to create book");
+      }
 
-if (book.alreadyExists) {
-  toast.info("Book with same title already exists.");
-  reset();
-  router.push(`/books/${existsCheck.data.slug}`);
-  return;
-}
-const segments=await saveBookSegments(book.data._id,userId,parsedPDF.content)
-if(!segments.success){
-  toast.error("Failed to save book segments");
-  throw new Error("Failed to save book segments");
-}
+      createdBookId = book.data._id as string;
+      for (const batch of batchSegments(parsedPDF.content)) {
+        const saved = await saveBookSegments(createdBookId, userId, batch);
+        if (!saved.success) {
+          throw new Error(saved.error ?? "Failed to save book segments");
+        }
+      }
+      createdBookId = undefined;
 reset();
 // router.push(`/books/${book.data.slug}`)
 router.push(`/`)
@@ -258,6 +265,15 @@ router.push(`/`)
       await new Promise((resolve) => setTimeout(resolve, 2000));
     } catch (error) {
       console.error("Error submitting form:", error);
+      toast.error(
+        error instanceof Error ? error.message : "Failed to upload book.",
+      );
+      if (createdBookId) {
+        // Don't let a cleanup failure hide the original error.
+        await deleteBookAndSegments(createdBookId).catch((cleanupError) =>
+          console.error("Error cleaning up book:", cleanupError),
+        );
+      }
     } finally {
       setIsSubmitting(false);
     }
